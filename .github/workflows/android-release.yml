@@ -18,23 +18,33 @@ concurrency:
 
 jobs:
   android-verify-and-package:
-    name: Test, Lint, and Package Android Release
+    name: Test, Lint, and Package Android (signed output only with signing configured)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout source with Git
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          SOURCE_REF: ${{ github.head_ref || github.ref_name }}
+          SOURCE_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          source_dir="$RUNNER_TEMP/silent-browser-source"
-          rm -rf "$source_dir"
-          repo="https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
-          git clone --no-tags --filter=blob:none --branch "$SOURCE_REF" "$repo" "$source_dir"
-          shopt -s dotglob
-          cp -a "$source_dir"/. "$GITHUB_WORKSPACE"/
-          rm -rf "$GITHUB_WORKSPACE/.git"
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          source_dir="$(mktemp -d "$RUNNER_TEMP/silent-browser-source.XXXXXX")"
+          trap 'rm -rf "$source_dir"' EXIT
+          git -C "$source_dir" init -q
+          # Fetch the immutable event commit, including the PR merge commit.
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::$auth"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+            git -C "$source_dir" fetch --no-tags --depth=1 \
+              "https://github.com/$GITHUB_REPOSITORY.git" "$SOURCE_SHA"
+          git -C "$source_dir" checkout --detach FETCH_HEAD
+          resolved_sha="$(git -C "$source_dir" rev-parse HEAD)"
+          test "$resolved_sha" = "$SOURCE_SHA"
+          echo "Verified source commit: $resolved_sha"
+          echo "VERIFIED_SOURCE_SHA=$resolved_sha" >> "$GITHUB_ENV"
+          git -C "$source_dir" archive HEAD | tar -x -C "$GITHUB_WORKSPACE"
 
       - name: Verify runner toolchain
         shell: bash
@@ -54,22 +64,29 @@ jobs:
 
       - name: Decode upload keystore when release secrets exist
         id: keystore
+        if: github.event_name != 'pull_request'
         shell: bash
         env:
           UPLOAD_KEYSTORE_BASE64: ${{ secrets.UPLOAD_KEYSTORE_BASE64 }}
         run: |
           set -euo pipefail
           if [ -n "$UPLOAD_KEYSTORE_BASE64" ]; then
-            printf '%s' "$UPLOAD_KEYSTORE_BASE64" | base64 --decode > my-upload-key.jks
+            printf '%s' "$UPLOAD_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/my-upload-key.jks"
             echo "signed=true" >> "$GITHUB_OUTPUT"
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Reject an unsigned release tag
+        if: startsWith(github.ref, 'refs/tags/v') && steps.keystore.outputs.signed != 'true'
+        run: |
+          echo "::error::Version tags require configured signing; debug CI is not a release."
+          exit 1
+
       - name: Build signed release APK and AAB when signing is configured
         if: steps.keystore.outputs.signed == 'true'
         env:
-          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
+          KEYSTORE_PATH: ${{ runner.temp }}/my-upload-key.jks
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
@@ -78,7 +95,44 @@ jobs:
           mkdir -p dist
           cp app/build/outputs/apk/release/*.apk dist/
           cp app/build/outputs/bundle/release/*.aab dist/
-          sha256sum dist/* > dist/SHA256SUMS-android.txt
+          evidence="$RUNNER_TEMP/signed-android-evidence"
+          mkdir -p "$evidence"
+          printf 'source_sha=%s\nrun_id=%s\nrun_attempt=%s\n' "$VERIFIED_SOURCE_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$evidence/provenance.txt"
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:?Android SDK not configured}}"
+          tools_dir="$(find "$sdk/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
+          test -x "$tools_dir/apksigner"
+          test -x "$tools_dir/aapt2"
+          for apk in app/build/outputs/apk/release/*.apk; do
+            test -f "$apk"
+            name="$(basename "$apk")"
+            cert_output="$("$tools_dir/apksigner" verify --verbose --print-certs "$apk")"
+            if grep -qi 'CN=Android Debug' <<< "$cert_output"; then exit 1; fi
+            grep -E '^Signer #[0-9]+ certificate SHA-256 digest:' <<< "$cert_output" > "$evidence/$name.cert.txt"
+            "$tools_dir/aapt2" dump badging "$apk" | sed -n '1p' > "$evidence/$name.manifest.txt"
+            grep -q '^package: .*versionCode=.*versionName=' "$evidence/$name.manifest.txt"
+            (cd "$(dirname "$apk")" && sha256sum "$name") >> "$evidence/SHA256SUMS.txt"
+          done
+          for aab in app/build/outputs/bundle/release/*.aab; do
+            test -f "$aab"
+            name="$(basename "$aab")"
+            LC_ALL=C jarsigner -verify "$aab" > "$evidence/$name.verify.txt"
+            grep -q '^jar verified\.' "$evidence/$name.verify.txt"
+            cert_output="$(LC_ALL=C keytool -printcert -jarfile "$aab")"
+            if grep -qi 'CN=Android Debug' <<< "$cert_output"; then exit 1; fi
+            grep -E '^[[:space:]]*SHA256:' <<< "$cert_output" > "$evidence/$name.cert.txt"
+            (cd "$(dirname "$aab")" && sha256sum "$name") >> "$evidence/SHA256SUMS.txt"
+          done
+          cp "$evidence/SHA256SUMS.txt" dist/SHA256SUMS-android.txt
+
+      - name: Retain signed output evidence only (no binary publication)
+        if: steps.keystore.outputs.signed == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: android-signed-evidence-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/signed-android-evidence/
+          if-no-files-found: error
+          retention-days: 14
+          include-hidden-files: false
 
       - name: Verify debug APK and portal package when signing is not configured
         if: steps.keystore.outputs.signed != 'true'
@@ -96,7 +150,7 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
           ./gradlew :app:assembleDebug --stacktrace --no-daemon
-          bash ops/production/package-website.sh "${GITHUB_SHA::8}" dist
+          bash ops/production/package-website.sh "debug-ci-${VERIFIED_SOURCE_SHA::8}" dist
           cp app/build/outputs/apk/debug/*.apk dist/
           sha256sum dist/* > dist/SHA256SUMS-ci.txt
 
@@ -105,8 +159,12 @@ jobs:
         run: |
           set -euo pipefail
           find dist -maxdepth 1 -type f -print -exec sha256sum {} \;
-          echo "PASS: Android outputs verified locally."
-          echo "Artifacts are not published by pull-request CI; protected signing and release publication remain separate gates."
+          if [ "${{ steps.keystore.outputs.signed }}" = true ]; then
+            echo "PASS: signed Android candidate; publication and device QA remain separate."
+          else
+            echo "PASS: debug-only Android CI; NOT a signed production release."
+          fi
+          echo "No release binaries are published by this workflow."
 
   web-portal-validate:
     name: Validate Web Portal Assets and Scripts
@@ -116,16 +174,26 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          SOURCE_REF: ${{ github.head_ref || github.ref_name }}
+          SOURCE_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          source_dir="$RUNNER_TEMP/silent-browser-source-web"
-          rm -rf "$source_dir"
-          repo="https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
-          git clone --no-tags --filter=blob:none --branch "$SOURCE_REF" "$repo" "$source_dir"
-          shopt -s dotglob
-          cp -a "$source_dir"/. "$GITHUB_WORKSPACE"/
-          rm -rf "$GITHUB_WORKSPACE/.git"
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          source_dir="$(mktemp -d "$RUNNER_TEMP/silent-browser-source.XXXXXX")"
+          trap 'rm -rf "$source_dir"' EXIT
+          git -C "$source_dir" init -q
+          # Fetch the immutable event commit, including the PR merge commit.
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::$auth"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+            git -C "$source_dir" fetch --no-tags --depth=1 \
+              "https://github.com/$GITHUB_REPOSITORY.git" "$SOURCE_SHA"
+          git -C "$source_dir" checkout --detach FETCH_HEAD
+          resolved_sha="$(git -C "$source_dir" rev-parse HEAD)"
+          test "$resolved_sha" = "$SOURCE_SHA"
+          echo "Verified source commit: $resolved_sha"
+          echo "VERIFIED_SOURCE_SHA=$resolved_sha" >> "$GITHUB_ENV"
+          git -C "$source_dir" archive HEAD | tar -x -C "$GITHUB_WORKSPACE"
 
       - name: Verify runner toolchain
         run: |
@@ -150,5 +218,5 @@ jobs:
       - name: Package portal archive and print checksum
         run: |
           set -euo pipefail
-          bash ops/production/package-website.sh "ci-${GITHUB_RUN_NUMBER:-local}" /tmp/portal-out
+          bash ops/production/package-website.sh "ci-${VERIFIED_SOURCE_SHA::8}-${GITHUB_RUN_NUMBER:-local}" /tmp/portal-out
           find /tmp/portal-out -maxdepth 2 -type f -print -exec sha256sum {} \;
